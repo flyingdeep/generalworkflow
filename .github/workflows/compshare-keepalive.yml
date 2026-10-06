@@ -35,6 +35,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Show pinned SDK version
+        run: pip show ucloud-sdk-python3 | grep -E '^(Name|Version):'
+
       - name: Run keepalive script
         env:
           COMPSHARE_PUBLIC_KEY: ${{ secrets.COMPSHARE_PUBLIC_KEY }}

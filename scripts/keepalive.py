@@ -24,6 +24,15 @@ except ImportError:
 
 API_BASE_URL = "https://api.compshare.cn"
 
+# Authentication failures are permanent: retrying them only wastes the run's
+# time budget and hides the real cause behind a wall of warnings.
+AUTH_ERROR_CODES = {
+    171,  # Signature VerifyAC Error
+    172,  # PublicKey is invalid
+    173,  # Signature is expired
+    174,  # Signature is invalid
+}
+
 # ---------------------------------------------------------------------------
 # Timing budget. Every wait loop is clamped by the remaining budget, so a run
 # can never outlive GLOBAL_BUDGET_SEC (the workflow timeout must be bigger).
@@ -86,6 +95,26 @@ FAILED_STATES = {
 WITHOUT_GPU_SPEC = "A"
 
 
+class AuthenticationError(RuntimeError):
+    """The platform rejected our credential; retrying cannot help."""
+
+
+def _extract_ret_code(exc: Exception) -> int | None:
+    """Best-effort RetCode extraction across SDK exception shapes."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        return code
+    message = str(exc)
+    for known in AUTH_ERROR_CODES:
+        if f"- {known}:" in message or f"RetCode': {known}" in message:
+            return known
+    return None
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    return _extract_ret_code(exc) in AUTH_ERROR_CODES
+
+
 def _invoke(client: Client, action: str, params: dict, deadline: float | None = None,
             max_attempts: int = API_MAX_RETRIES) -> dict:
     """Call an API action with retries that are bounded by `deadline`.
@@ -94,13 +123,18 @@ def _invoke(client: Client, action: str, params: dict, deadline: float | None = 
     API_TIMEOUT_SEC); only retries are skipped once the budget is gone, so a
     near-expired deadline degrades to "one attempt" rather than "no call".
     Network errors are returned as a synthetic RetCode so callers have a single
-    failure shape to handle.
+    failure shape to handle. Authentication failures raise immediately.
     """
     last_error = ""
     for attempt in range(1, max_attempts + 1):
         try:
             return client.ucompshare().invoke(action, params)
         except Exception as e:  # noqa: BLE001 - SDK raises several exception types
+            if _is_auth_error(e):
+                raise AuthenticationError(
+                    f"CompShare rejected the credential ({e}). Update the "
+                    f"COMPSHARE_PUBLIC_KEY / COMPSHARE_PRIVATE_KEY secrets."
+                ) from e
             last_error = str(e)
             logger.warning(f"[{params.get('UHostId', '-')}] {action} exception "
                            f"(attempt {attempt}/{max_attempts}): {e}")
@@ -479,6 +513,9 @@ def process_instance(public_key: str, private_key: str, instance: dict,
     try:
         ok = ensure_running(client, instance, global_deadline=global_deadline,
                             instance_budget=instance_budget)
+    except AuthenticationError:
+        # Permanent failure: let main() abort the whole run immediately.
+        raise
     except Exception as e:  # noqa: BLE001 - never let one instance kill the run
         logger.error(f"[{uhost_id}] {name} unexpected error: {e}")
         ok = False
@@ -525,6 +562,14 @@ def main():
         try:
             instances = list_instances(client, deadline=list_deadline)
             break
+        except AuthenticationError as e:
+            logger.error("-" * 70)
+            logger.error("AUTHENTICATION FAILED — the run cannot continue.")
+            logger.error(f"{e}")
+            logger.error("Fix: CompShare console -> API keys, then update the repo "
+                         "secrets COMPSHARE_PUBLIC_KEY / COMPSHARE_PRIVATE_KEY.")
+            logger.error("-" * 70)
+            sys.exit(1)
         except Exception as e:  # noqa: BLE001 - transient API/network failures
             remaining = _remaining(list_deadline)
             logger.error(f"Failed to list instances: {e}")

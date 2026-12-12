@@ -24,8 +24,13 @@ concurrency:
 jobs:
   keepalive:
     runs-on: ubuntu-latest
+    # workflow 内的 GITHUB_TOKEN 需要写权限才能推心跳提交
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -58,3 +63,27 @@ jobs:
           fi
           python scripts/keepalive.py $ARGS
         timeout-minutes: 18
+
+      # GitHub 会在仓库连续 60 天无 commit 时自动 disable 定时 workflow（本次
+      # 即因此被禁用于 2026-12-05）。每次运行成功后推送一个心跳提交刷新
+      # "最近活动" 时间戳，只要 workflow 还在跑，就永远不会触发该策略。
+      # 心跳失败只警告，不影响本此保活的结果判定。
+      - name: Push keepalive heartbeat commit
+        if: success() && github.event_name == 'schedule'
+        run: |
+          git config user.name  "keepalive-bot"
+          git config user.email "actions@github.com"
+          ts=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
+          printf 'heartbeat: %s\nlast successful keepalive run: %s\n' \
+            "$ts" "${{ github.run_id }}" > .heartbeat
+          git add .heartbeat
+          if git diff --cached --quiet; then
+            echo "No heartbeat change needed"
+          else
+            git commit -m "chore: keepalive heartbeat $ts"
+            until git push origin HEAD:main; do
+              echo "push failed, retrying after remote sync..."
+              sleep 3
+              git pull --rebase origin main || true
+            done
+          fi

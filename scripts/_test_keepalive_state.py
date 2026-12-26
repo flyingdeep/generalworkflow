@@ -76,13 +76,15 @@ class Sim:
     """
 
     def __init__(self, name, initial_state, transitions=None, start_fails=False,
-                 clock_exposed=True, clock_refresh_on_stop=True):
+                 clock_exposed=True, clock_refresh_on_stop=True,
+                 without_gpu_rejected=False):
         self.name = name
         self.state = initial_state
         self.transitions = transitions or {}
         self.start_fails = start_fails
         self.clock_exposed = clock_exposed
         self.clock_refresh_on_stop = clock_refresh_on_stop
+        self.without_gpu_rejected = without_gpu_rejected
         self.now = 1_800_000_000  # fixed base epoch
         self.stop_time = self.now - SEVEN_DAYS
         self.release_time = self.now
@@ -105,6 +107,8 @@ class Sim:
             self.start_calls += 1
             if self.start_fails:
                 return {"RetCode": 1, "Message": "StartCompShareInstance failed"}
+            if self.without_gpu_rejected and params.get("WithoutGpuSpec"):
+                return {"RetCode": 8442, "Message": "A (2C4G) without-GPU startup is only available for third-party instances"}
             self.state = self.transitions.get((self.state, "start"), self.state)
             return {"RetCode": 0}
         if action == "StopCompShareInstance":
@@ -187,31 +191,41 @@ def main():
     check(not ok, "Case 4: should fail when the release clock never advances")
     check(elapsed < 20, f"Case 4: must stay bounded, took {elapsed:.1f}s")
 
-    # 5) API omits the clock fields -> fall back to the state signal.
-    print("Case 5: clocks not exposed -> state-based fallback")
+    # 5) Platform rejects 无卡模式 (RetCode 8442), but normal start works.
+    print("Case 5: 8442 without-GPU rejection -> normal-start fallback")
+    s = Sim("fallback", "Stopped", transitions={
+        ("Stopped", "start"): "Running",
+        ("Running", "stop"): "Stopped",
+    }, without_gpu_rejected=True)
+    ok, elapsed = run(s, "without-gpu-fallback")
+    check(ok, "Case 5: should succeed through normal-start fallback")
+    check(s.start_calls >= 2, f"Case 5: expected fallback start, got {s.start_calls}")
+
+    # 6) API omits the clock fields -> fall back to the state signal.
+    print("Case 6: clocks not exposed -> state-based fallback")
     s = Sim("noclocks", "Running", clock_exposed=False,
             transitions={("Running", "stop"): "Stopped"})
     ok, elapsed = run(s, "no-clocks")
     check(ok, "Case 5: should fall back to the Stopped signal and succeed")
 
-    # 6) Failed state -> stop to refresh the clock.
-    print("Case 6: failure state 初始化失败")
+    # 7) Failed state -> stop to refresh the clock.
+    print("Case 7: failure state 初始化失败")
     s = Sim("failed", "初始化失败", transitions={("初始化失败", "stop"): "Stopped"})
     ok, elapsed = run(s, "failed-state")
     check(ok, "Case 6: should succeed by refreshing the clock")
     check(elapsed < 10, f"Case 6: must not wait long, took {elapsed:.1f}s")
 
-    # 7) Budget already gone -> still attempt the stop (best effort), report fail.
-    print("Case 7: no budget left")
+    # 8) Budget already gone -> still attempt the stop (best effort), report fail.
+    print("Case 8: no budget left")
     s = Sim("nobudget", "Initializing")
     inst = {"UHostId": "uhost-test", "Name": "nobudget", "Region": "cn-wlcb", "Zone": "cn-wlcb-01"}
     ok = keepalive.ensure_running(FakeClient(s), inst, global_deadline=time.time() - 1)
     print(f"  -> nobudget: ok={ok} stop={s.stop_calls}")
     check(s.stop_calls >= 1, f"Case 7: expected a best-effort stop, got {s.stop_calls}")
 
-    # 8) Clock must actually be compared, not assumed: an unchanged clock with a
+    # 9) Clock must actually be compared, not assumed: an unchanged clock with a
     #    Stopped state is still a failure.
-    print("Case 8: unchanged clock must not be treated as success")
+    print("Case 9: unchanged clock must not be treated as success")
     before = (1_800_000_000, 1_800_000_000 - SEVEN_DAYS)
     s = Sim("stale", "Running", clock_refresh_on_stop=False)
     ok, _ = run(s, "stale-clock", clock_before=before)

@@ -65,17 +65,17 @@ jobs:
         timeout-minutes: 18
 
       # GitHub 会在仓库连续 60 天无 commit 时自动 disable 定时 workflow（本次
-      # 即因此被禁用于 2026-12-05）。每次运行成功后推送一个心跳提交刷新
-      # "最近活动" 时间戳，只要 workflow 还在跑，就永远不会触发该策略。
-      # 心跳失败只警告，不影响本此保活的结果判定。
+      # 即因此被禁用于 2026-12-05）。每次定时运行都推送一个心跳提交刷新
+      # "最近活动" 时间戳；即使保活步骤失败也必须执行心跳，否则连续故障
+      # 会再次触发自动禁用。心跳失败只警告，不影响本次保活的结果判定。
       - name: Push keepalive heartbeat commit
-        if: success() && github.event_name == 'schedule'
+        if: always() && github.event_name == 'schedule'
         run: |
           git config user.name  "keepalive-bot"
           git config user.email "actions@github.com"
           ts=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
-          printf 'heartbeat: %s\nlast successful keepalive run: %s\n' \
-            "$ts" "${{ github.run_id }}" > .heartbeat
+          printf 'heartbeat: %s\nlast scheduled keepalive run: %s\nworkflow status: %s\n' \
+            "$ts" "${{ github.run_id }}" "${{ job.status }}" > .heartbeat
           git add .heartbeat
           if git diff --cached --quiet; then
             echo "No heartbeat change needed"

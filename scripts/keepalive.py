@@ -130,11 +130,17 @@ def _invoke(client: Client, action: str, params: dict, deadline: float | None = 
         try:
             return client.ucompshare().invoke(action, params)
         except Exception as e:  # noqa: BLE001 - SDK raises several exception types
+            error_code = _extract_ret_code(e)
             if _is_auth_error(e):
                 raise AuthenticationError(
                     f"CompShare rejected the credential ({e}). Update the "
                     f"COMPSHARE_PUBLIC_KEY / COMPSHARE_PRIVATE_KEY secrets."
                 ) from e
+            if error_code == 8442:
+                # This is a capability mismatch, not a transient API failure.
+                # Return the platform code so _start_instance can immediately
+                # retry without WithoutGpuSpec instead of wasting 3 attempts.
+                return {"RetCode": 8442, "Message": str(e)}
             last_error = str(e)
             logger.warning(f"[{params.get('UHostId', '-')}] {action} exception "
                            f"(attempt {attempt}/{max_attempts}): {e}")
@@ -454,12 +460,33 @@ def _start_instance(client: Client, uhost_id: str, region: str, zone: str,
         logger.info(f"[{uhost_id}] StartCompShareInstance OK")
         return True
     message = resp.get("Message", "")
-    logger.error(f"[{uhost_id}] Start failed: {message}")
+    logger.warning(f"[{uhost_id}] WithoutGpuSpec start failed: {message}")
     # Answers like "instance is already running" are not real failures.
     lowered = message.lower()
     if "already" in lowered or "running" in lowered:
         logger.info(f"[{uhost_id}] treating start response as benign")
         return True
+
+    # CompShare may change which instance classes support 无卡模式. RetCode
+    # 8442 means the instance itself is valid but the WithoutGpuSpec=A request
+    # is not supported for it; retry once as a normal start instead of marking
+    # the keepalive cycle failed.
+    if resp.get("RetCode") == 8442 or "without-gpu startup is only available" in lowered:
+        normal_params = {"Region": region, "UHostId": uhost_id}
+        if zone:
+            normal_params["Zone"] = zone
+        logger.warning(f"[{uhost_id}] 无卡模式不受支持，降级为普通启动")
+        normal_resp = _invoke(client, "StartCompShareInstance", normal_params,
+                              deadline=deadline)
+        if normal_resp.get("RetCode") == 0:
+            logger.info(f"[{uhost_id}] normal StartCompShareInstance OK")
+            return True
+        normal_message = normal_resp.get("Message", "")
+        normal_lowered = normal_message.lower()
+        if "already" in normal_lowered or "running" in normal_lowered:
+            logger.info(f"[{uhost_id}] treating normal start response as benign")
+            return True
+        logger.error(f"[{uhost_id}] normal start failed: {normal_message}")
     return False
 
 
